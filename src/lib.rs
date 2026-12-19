@@ -464,8 +464,16 @@ impl Encoder {
             Ok(trace) => Ok(trace),
             Err(err) => {
                 out.truncate(orig_len);
+                self.reset_state();
                 Err(err)
             }
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.finder.begin_stream();
+        for slot in &mut self.cache {
+            slot.reset();
         }
     }
 
@@ -478,10 +486,7 @@ impl Encoder {
         out.try_reserve(16).map_err(|_| Error::Alloc)?;
         let _ = out.try_reserve(n / 2);
 
-        self.finder.begin_stream();
-        for slot in &mut self.cache {
-            slot.reset();
-        }
+        self.reset_state();
 
         let mut t = 0u32;
         let mut w = Writer::new(out);
@@ -491,8 +496,9 @@ impl Encoder {
         let mut get = |p: usize, cache: &mut [Slot; 3]| -> Result<usize, Error> {
             let idx = p % 3;
             if cache[idx].pos != p {
-                cache[idx].pos = p;
+                cache[idx].pos = usize::MAX;
                 let limited = finder.candidates(data, p, &mut cache[idx].candidates)?;
+                cache[idx].pos = p;
                 cache[idx].limited = limited;
             }
             Ok(idx)

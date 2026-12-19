@@ -223,9 +223,10 @@ impl CyclicFinder {
         let mut best = 1usize;
 
         // Nearest earlier 2-byte match (at most as far as any 3+ byte match).
+        // Reserve before mutating `head2[k2]` so an `Error::Alloc` never leaves
+        // a cursor at `>= base + (inserted - origin)` in the table.
         let k2 = (usize::from(d[p]) << 8) | usize::from(d[p + 1]);
         let q2 = self.head2[k2];
-        self.head2[k2] = cur;
         if q2 >= self.base {
             let dist2 = (cur - q2) as usize;
             if dist2 <= MAX_DISTANCE {
@@ -237,6 +238,7 @@ impl CyclicFinder {
                 best = 2;
             }
         }
+        self.head2[k2] = cur;
 
         if p + 3 > n {
             self.inserted = p + 1;

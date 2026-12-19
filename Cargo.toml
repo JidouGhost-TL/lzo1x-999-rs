@@ -1,0 +1,25 @@
+[package]
+name = "lzo1x-999"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/JidouGhost-TL/lzo1x-999-rs"
+description = "Clean-room LZO1X-999 (level-9) encoder producing standard LZO1X streams (no_std + alloc)"
+keywords = ["lzo", "lzo1x", "compression", "encoder", "no-std"]
+categories = ["compression", "encoding", "no-std"]
+include = [
+    "src/**",
+    "tests/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]

@@ -1,6 +1,6 @@
 use lzo1x_999::{
     encode_lzo1x_999, encode_lzo1x_999_into, encode_lzo1x_999_traced, try_encode_lzo1x_999,
-    try_encode_lzo1x_999_traced, Trace, MAX_DISTANCE, MAX_MATCH_LEN,
+    try_encode_lzo1x_999_traced, Encoder, Trace, MAX_DISTANCE, MAX_MATCH_LEN,
 };
 
 /// Strict clean-room LZO1X decoder used to verify every encoded stream round-trips
@@ -399,4 +399,174 @@ fn chain_limit_is_handled_cleanly() {
     }
     let (_, trace) = assert_roundtrip(&data);
     assert!(trace.contains(Trace::CHAIN_LIMIT));
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[test]
+fn cyclic_window_wraparound_over_64kib() {
+    // Exercise multiple full 64 KiB cyclic window wraps with explicit matches
+    // spanning across the 65,536 and 131,072 boundaries at exact MAX_DISTANCE.
+    let mut data = synthetic_mixed(160_000, 0xABCD_1234);
+    let marker: Vec<u8> = (0..32).map(|i| 0xC0 + i).collect();
+    data[20_000..20_032].copy_from_slice(&marker);
+    data[20_000 + MAX_DISTANCE..20_000 + MAX_DISTANCE + 32].copy_from_slice(&marker);
+    data[65_520..65_552].copy_from_slice(&marker);
+    data[65_520 + MAX_DISTANCE..65_520 + MAX_DISTANCE + 32].copy_from_slice(&marker);
+    data[131_050..131_082].copy_from_slice(&marker);
+
+    let (enc, trace) = assert_roundtrip(&data);
+    assert_eq!(enc.len(), 4003);
+    assert_eq!(fnv1a64(&enc), 0xa86f_e503_b1e9_266f);
+    assert_eq!(trace.bits(), 0x0000_fecb);
+}
+
+#[test]
+fn encoder_batch_reuse_and_try_encode_into() {
+    let mut encoder = Encoder::try_new().unwrap();
+    let mut reusable_buf = Vec::new();
+
+    let inputs: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0x42],
+        vec![1, 2],
+        vec![1, 2, 3],
+        b"ABCDABCDABCDABCDABCD".to_vec(),
+        vec![0x5Au8; 5_000],
+        synthetic_random(4_096, 0x1111_2222),
+        synthetic_mixed(20_000, 0x9E37_79B9),
+        synthetic_mixed(80_000, 0x5555_AAAA),
+        // Repeat an earlier input to ensure no cross-stream history leaks.
+        b"ABCDABCDABCDABCDABCD".to_vec(),
+        synthetic_mixed(4_096, 0x9E37_79B9),
+        synthetic_random(70_000, 0xDEAD_BEEF),
+    ];
+
+    for input in &inputs {
+        let (expected, expected_trace) = encode_lzo1x_999_traced(input);
+
+        // `encode` / `try_encode`
+        assert_eq!(encoder.encode(input), expected);
+        assert_eq!(encoder.try_encode(input).unwrap(), expected);
+
+        // `encode_traced` / `try_encode_traced`
+        assert_eq!(
+            encoder.encode_traced(input),
+            (expected.clone(), expected_trace)
+        );
+        assert_eq!(
+            encoder.try_encode_traced(input).unwrap(),
+            (expected.clone(), expected_trace)
+        );
+
+        // `encode_into` preserves prefix
+        reusable_buf.clear();
+        reusable_buf.extend_from_slice(&[0xDE, 0xAD]);
+        encoder.encode_into(input, &mut reusable_buf).unwrap();
+        assert_eq!(&reusable_buf[..2], &[0xDE, 0xAD]);
+        assert_eq!(&reusable_buf[2..], expected.as_slice());
+
+        // `try_encode_into` preserves prefix
+        reusable_buf.clear();
+        reusable_buf.extend_from_slice(&[0xBE, 0xEF]);
+        encoder.try_encode_into(input, &mut reusable_buf).unwrap();
+        assert_eq!(&reusable_buf[..2], &[0xBE, 0xEF]);
+        assert_eq!(&reusable_buf[2..], expected.as_slice());
+
+        // `encode_traced_into`
+        reusable_buf.clear();
+        let trace = encoder
+            .encode_traced_into(input, &mut reusable_buf)
+            .unwrap();
+        assert_eq!(reusable_buf, expected);
+        assert_eq!(trace, expected_trace);
+
+        let decoded = decode_lzo1x(&expected).expect("reused encoder stream must decode");
+        assert_eq!(decoded, *input);
+    }
+}
+
+#[test]
+fn reference_fingerprints_match_byte_for_byte() {
+    let mut encoder = Encoder::new();
+
+    let cases: [(&str, Vec<u8>, usize, u64, u32); 10] = [
+        ("empty", vec![], 3, 0x5b3b_4718_b5a7_1bbc, 0x0000_0000),
+        ("one", vec![0x42], 5, 0x7711_73d0_c055_cfcc, 0x0000_0000),
+        (
+            "rle_5k",
+            vec![0x5Au8; 5_000],
+            34,
+            0x480e_6a9c_a10f_3177,
+            0x0000_2200,
+        ),
+        (
+            "zeros_100k",
+            vec![0u8; 100_000],
+            543,
+            0xb48b_ff96_fa8c_548e,
+            0x0000_2200,
+        ),
+        (
+            "rand_64k",
+            synthetic_random(65_536, 0xDEAD_BEEF ^ 65_536),
+            65_802,
+            0xf9a6_62f0_b2cf_e404,
+            0x0000_9c00,
+        ),
+        (
+            "rand_150k",
+            synthetic_random(150_000, 0x1234_5678),
+            150_605,
+            0x0fcc_da1b_2d07_8aaf,
+            0x0000_9c00,
+        ),
+        (
+            "mixed_20000",
+            synthetic_mixed(20_000, 0x9E37_79B9 ^ 5),
+            575,
+            0xf57e_a400_c2ac_d5d4,
+            0x0000_f60b,
+        ),
+        (
+            "mixed_70000",
+            synthetic_mixed(70_000, 0x9E37_79B9 ^ 6),
+            1_625,
+            0xa669_45f6_3b06_f5da,
+            0x0000_fe2b,
+        ),
+        (
+            "mixed_200000",
+            synthetic_mixed(200_000, 0x9E37_79B9 ^ 7),
+            6_009,
+            0xb636_1a62_0031_3d23,
+            0x0000_feab,
+        ),
+        (
+            "mixed_300000",
+            synthetic_mixed(300_000, 0x9E37_79B9 ^ 8),
+            7_485,
+            0x51fd_1bb6_0a7d_54a2,
+            0x0000_ff2b,
+        ),
+    ];
+
+    for (name, input, exp_len, exp_hash, exp_trace) in &cases {
+        let (enc, trace) = encoder.encode_traced(input);
+        assert_eq!(enc.len(), *exp_len, "{name}: length mismatch");
+        assert_eq!(fnv1a64(&enc), *exp_hash, "{name}: hash mismatch");
+        assert_eq!(trace.bits(), *exp_trace, "{name}: trace mismatch");
+        assert_eq!(
+            decode_lzo1x(&enc).unwrap(),
+            *input,
+            "{name}: decode mismatch"
+        );
+    }
 }

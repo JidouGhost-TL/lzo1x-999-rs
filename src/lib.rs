@@ -1,9 +1,33 @@
 //! Clean-room LZO1X-999 (level-9) encoder producing standard LZO1X streams.
 //!
 //! This crate implements a `#![no_std]` (with `alloc`), zero-dependency, safe-Rust
-//! encoder reproducing the LZO1X-999 parse: literal runs and back-reference matches
+//! encoder implementing the LZO1X-999 parse: literal runs and back-reference matches
 //! across all five LZO1X token shapes, terminated by the standard `11 00 00` end
 //! marker.
+//!
+//! # Workspace & Memory Model
+//!
+//! Match finding uses a fixed-size cyclic window (`448 KiB` of hash and link tables,
+//! independent of input length). Construct an [`Encoder`] once and reuse it across
+//! multiple streams to avoid reallocating the match-finder tables between calls:
+//!
+//! ```
+//! use lzo1x_999::Encoder;
+//!
+//! let mut encoder = Encoder::try_new()?;
+//! let mut out = Vec::new();
+//!
+//! encoder.encode_into(b"ABCDABCDABCDABCDABCD", &mut out)?;
+//! assert!(out.ends_with(&[0x11, 0x00, 0x00]));
+//!
+//! out.clear();
+//! encoder.encode_into(b"hello hello hello hello", &mut out)?;
+//! assert!(out.ends_with(&[0x11, 0x00, 0x00]));
+//! # Ok::<(), lzo1x_999::Error>(())
+//! ```
+//!
+//! One-shot convenience functions ([`encode_lzo1x_999`], [`try_encode_lzo1x_999`],
+//! [`encode_lzo1x_999_into`], and their `_traced` variants) are also provided.
 //!
 //! # Stream Grammar
 //!
@@ -20,10 +44,11 @@
 //!
 //! # Parse Overview
 //!
-//! - **Match finder**: Every position is indexed into `2^14` hash buckets by its first
-//!   three bytes. Searches walk nearest-first up to 4096 entries and distance `0xBFFF`,
-//!   retaining strictly longer candidates up to length 2048. A 2-byte candidate tracks
-//!   the nearest earlier occurrence of the first two bytes.
+//! - **Match finder**: Positions are indexed incrementally into a fixed-size cyclic
+//!   window with `2^14` 3-byte hash buckets and a `2^16` 2-byte prefix table.
+//!   Searches walk nearest-first up to 4096 entries and distance `0xBFFF`, retaining
+//!   strictly longer candidates up to length 2048. A 2-byte candidate tracks the
+//!   nearest earlier occurrence of the first two bytes.
 //! - **Shortening**: A longest candidate `(L, D)` is shortened to `(L - 1, D1)` when
 //!   `4 <= L <= 9`, `D > 0x800`, and `D1 <= 0x800`; a far length-10 match is shortened
 //!   to a length-8 match within `0x800`; a far match of length `10..=34` is shortened
@@ -72,18 +97,20 @@
 
 extern crate alloc;
 
+mod finder;
+mod writer;
+
 use alloc::vec::Vec;
 use core::fmt;
+
+use finder::{Candidate, CyclicFinder};
+use writer::{try_extend, Writer};
 
 /// Maximum back-reference distance supported by the LZO1X-999 encoder (`0xBFFF`).
 pub const MAX_DISTANCE: usize = 0xBFFF;
 
 /// Maximum match length emitted in a single LZO1X-999 token (`2048`).
 pub const MAX_MATCH_LEN: usize = 2048;
-
-const CHAIN: usize = 4096;
-const NONE: usize = usize::MAX;
-const HASH_BITS: u32 = 14;
 
 /// Errors returned by fallible encoding functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,104 +130,6 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-fn alloc_filled(len: usize, val: usize) -> Result<Vec<usize>, Error> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| Error::Alloc)?;
-    v.resize(len, val);
-    Ok(v)
-}
-
-struct Finder<'a> {
-    data: &'a [u8],
-    /// Nearest earlier position with the same first three bytes.
-    prev3: Vec<usize>,
-    /// Nearest earlier position with the same first two bytes.
-    prev2: Vec<usize>,
-}
-
-/// Hash bucket of the three bytes starting at `p`.
-fn hash3(d: &[u8], p: usize) -> usize {
-    let v = ((u32::from(d[p]) << 5 ^ u32::from(d[p + 1])) << 5) ^ u32::from(d[p + 2]);
-    ((v.wrapping_mul(0x9F5F) >> 5) & ((1 << HASH_BITS) - 1)) as usize
-}
-
-impl<'a> Finder<'a> {
-    fn try_new(data: &'a [u8]) -> Result<Self, Error> {
-        let n = data.len();
-        let mut prev3 = alloc_filled(n, NONE)?;
-        let mut prev2 = alloc_filled(n, NONE)?;
-        let mut head2 = alloc_filled(1 << 16, NONE)?;
-        let mut head3 = alloc_filled(1 << HASH_BITS, NONE)?;
-        for p in 0..n {
-            if p + 2 <= n {
-                let k2 = (usize::from(data[p]) << 8) | usize::from(data[p + 1]);
-                prev2[p] = head2[k2];
-                head2[k2] = p;
-            }
-            if p + 3 <= n {
-                let h = hash3(data, p);
-                prev3[p] = head3[h];
-                head3[h] = p;
-            }
-        }
-        Ok(Self { data, prev3, prev2 })
-    }
-
-    /// Populate `out` with `(length, distance)` candidates at `p` with strictly
-    /// increasing lengths and distances, plus a leading 2-byte entry when the nearest
-    /// 2-byte match is nearer than every longer one.
-    ///
-    /// Returns whether the hash chain walk stopped at the entry limit.
-    fn candidates(&self, p: usize, out: &mut Vec<(usize, usize)>) -> Result<bool, Error> {
-        out.clear();
-        let d = self.data;
-        let n = d.len();
-        if p + 2 > n {
-            return Ok(false);
-        }
-        let lim = (n - p).min(MAX_MATCH_LEN);
-        let mut best = 1;
-        let q2 = self.prev2[p];
-        if q2 != NONE && p - q2 <= MAX_DISTANCE {
-            out.try_reserve(1).map_err(|_| Error::Alloc)?;
-            out.push((2, p - q2));
-            best = 2;
-        }
-        if p + 3 > n {
-            return Ok(false);
-        }
-        let mut c = self.prev3[p];
-        let mut steps = 0;
-        while c != NONE && p - c <= MAX_DISTANCE && steps < CHAIN {
-            let cu = c;
-            if d[cu..cu + 3] != d[p..p + 3] {
-                c = self.prev3[cu];
-                steps += 1;
-                continue;
-            }
-            let mut l = 3;
-            while l < lim && d[cu + l] == d[p + l] {
-                l += 1;
-            }
-            if l > best {
-                let dist = p - cu;
-                if best == 2 && out.len() == 1 && out[0].1 > dist {
-                    out.clear();
-                }
-                out.try_reserve(1).map_err(|_| Error::Alloc)?;
-                out.push((l, dist));
-                best = l;
-                if l == lim {
-                    return Ok(false);
-                }
-            }
-            c = self.prev3[cu];
-            steps += 1;
-        }
-        Ok(steps == CHAIN && c != NONE && p - c <= MAX_DISTANCE)
-    }
-}
 
 /// Literals accumulated since the previous match (or since stream start).
 #[derive(Clone, Copy)]
@@ -266,13 +195,17 @@ struct Choice {
     cut: u32,
 }
 
-fn exact(c: &[(usize, usize)], len: usize) -> Option<usize> {
-    c.iter().find(|x| x.0 == len).map(|x| x.1)
+fn exact(c: &[Candidate], len: usize) -> Option<usize> {
+    c.iter()
+        .find(|x| usize::from(x.len) == len)
+        .map(|x| usize::from(x.dist))
 }
 
 /// Best admissible match at a position given its candidate list `c`.
-fn best(c: &[(usize, usize)], lits: Lits) -> Option<Choice> {
-    let &(mut l, mut d) = c.last()?;
+fn best(c: &[Candidate], lits: Lits) -> Option<Choice> {
+    let last = *c.last()?;
+    let mut l = usize::from(last.len);
+    let mut d = usize::from(last.dist);
     let mut cut = 0;
     if (4..=9).contains(&l) && d > 0x800 {
         if let Some(d1) = exact(c, l - 1).filter(|&x| x <= 0x800) {
@@ -307,124 +240,28 @@ fn score(len: usize, cost: usize) -> isize {
     2 * len as isize - 4 * cost as isize
 }
 
-fn try_push(o: &mut Vec<u8>, byte: u8) -> Result<(), Error> {
-    o.try_reserve(1).map_err(|_| Error::Alloc)?;
-    o.push(byte);
-    Ok(())
-}
-
-fn try_extend(o: &mut Vec<u8>, slice: &[u8]) -> Result<(), Error> {
-    o.try_reserve(slice.len()).map_err(|_| Error::Alloc)?;
-    o.extend_from_slice(slice);
-    Ok(())
-}
-
-fn try_push_ext(o: &mut Vec<u8>, mut n: usize) -> Result<(), Error> {
-    let zeros = if n > 255 { (n - 1) / 255 } else { 0 };
-    o.try_reserve(zeros.saturating_add(1))
-        .map_err(|_| Error::Alloc)?;
-    while n > 255 {
-        o.push(0);
-        n -= 255;
-    }
-    o.push(n as u8);
-    Ok(())
-}
-
-/// Stream writer for literal runs and the five LZO1X match shapes.
-struct Writer<'a> {
-    out: &'a mut Vec<u8>,
-    /// Index of the byte whose low two bits take the next `1..=3` trailing literals.
-    low: Option<usize>,
-    /// `0`: a literal run may start; `1`: after a run of 4+; `2`: after `1..=3` trailing literals.
-    state: u8,
-    first: bool,
-}
-
-impl Writer<'_> {
-    fn literals(&mut self, lits: &[u8]) -> Result<(), Error> {
-        let k = lits.len();
-        if k == 0 {
-            if !self.first {
-                self.state = 0;
-            }
-            return Ok(());
-        }
-        if self.first && k <= 238 {
-            try_push(self.out, (k + 0x11) as u8)?;
-            self.state = if k < 4 { 2 } else { 1 };
-        } else if let (Some(i), true) = (self.low, k <= 3) {
-            self.out[i] |= k as u8;
-            self.state = 2;
-        } else if k <= 18 {
-            try_push(self.out, (k - 3) as u8)?;
-            self.state = 1;
-        } else {
-            try_push(self.out, 0)?;
-            try_push_ext(self.out, k - 18)?;
-            self.state = 1;
-        }
-        try_extend(self.out, lits)?;
-        self.first = false;
-        Ok(())
-    }
-
-    /// Write one match and return its shape as a [`Trace`] bit.
-    fn matched(&mut self, l: usize, d: usize) -> Result<u32, Error> {
-        self.first = false;
-        let o = &mut *self.out;
-        let shape;
-        if l == 2 {
-            shape = Trace::SHAPE_PAIR;
-            let d = d - 1;
-            self.low = Some(o.len());
-            try_extend(o, &[((d & 3) << 2) as u8, (d >> 2) as u8])?;
-        } else if l == 3 && self.state == 1 && d > 0x800 && d <= 0xC00 {
-            shape = Trace::SHAPE_AFTER_RUN;
-            let d = d - 0x801;
-            self.low = Some(o.len());
-            try_extend(o, &[((d & 3) << 2) as u8, (d >> 2) as u8])?;
-        } else if l <= 8 && d <= 0x800 {
-            shape = Trace::SHAPE_SHORT;
-            let d = d - 1;
-            self.low = Some(o.len());
-            try_extend(
-                o,
-                &[(((l - 1) << 5) | ((d & 7) << 2)) as u8, (d >> 3) as u8],
-            )?;
-        } else if d <= 0x4000 {
-            shape = Trace::SHAPE_MID;
-            let d = d - 1;
-            let x = l - 2;
-            if x <= 31 {
-                try_push(o, 0x20 | x as u8)?;
-            } else {
-                try_push(o, 0x20)?;
-                try_push_ext(o, x - 31)?;
-            }
-            self.low = Some(o.len());
-            try_extend(o, &[((d & 63) << 2) as u8, (d >> 6) as u8])?;
-        } else {
-            shape = Trace::SHAPE_FAR;
-            let d = d - 0x4000;
-            let x = l - 2;
-            let hi = (((d >> 14) & 1) << 3) as u8;
-            if x <= 7 {
-                try_push(o, 0x10 | hi | x as u8)?;
-            } else {
-                try_push(o, 0x10 | hi)?;
-                try_push_ext(o, x - 7)?;
-            }
-            self.low = Some(o.len());
-            try_extend(o, &[((d & 63) << 2) as u8, ((d >> 6) & 0xFF) as u8])?;
-        }
-        self.state = 0;
-        Ok(shape)
-    }
-}
-
 /// Cached candidates: position, list, and whether the walk hit its entry limit.
-type Slot = (usize, Vec<(usize, usize)>, bool);
+struct Slot {
+    pos: usize,
+    candidates: Vec<Candidate>,
+    limited: bool,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            pos: usize::MAX,
+            candidates: Vec::new(),
+            limited: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pos = usize::MAX;
+        self.candidates.clear();
+        self.limited = false;
+    }
+}
 
 /// Bitset reporting which parse rules and stream shapes were exercised during one
 /// encoding pass.
@@ -510,8 +347,260 @@ impl Trace {
     }
 }
 
+/// Reusable LZO1X-999 encoder workspace.
+///
+/// Owns a fixed-size cyclic match finder (`448 KiB` of hash and link tables) and
+/// candidate scratch buffers. Reusing a single `Encoder` across multiple independent
+/// streams avoids reallocating or clearing the match-finder tables on every call.
+///
+/// Each encode call resets logical match-finder state so independent streams never
+/// share compression history.
+pub struct Encoder {
+    finder: CyclicFinder,
+    cache: [Slot; 3],
+}
+
+impl fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Encoder").finish_non_exhaustive()
+    }
+}
+
+impl Default for Encoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Encoder {
+    /// Allocate a new reusable LZO1X-999 encoder workspace.
+    ///
+    /// # Panics
+    ///
+    /// Panics if memory allocation fails. Use [`Encoder::try_new`] for fallible
+    /// allocation handling.
+    pub fn new() -> Self {
+        Self::try_new().expect("lzo1x-999 memory allocation failed")
+    }
+
+    /// Fallibly allocate a new reusable LZO1X-999 encoder workspace.
+    ///
+    /// Returns [`Error::Alloc`] if allocating the fixed-size match-finder tables fails.
+    pub fn try_new() -> Result<Self, Error> {
+        Ok(Self {
+            finder: CyclicFinder::try_new()?,
+            cache: [Slot::new(), Slot::new(), Slot::new()],
+        })
+    }
+
+    /// Encode `input` as one standard LZO1X stream, end marker included.
+    ///
+    /// # Panics
+    ///
+    /// Panics if output allocation fails. Use [`Encoder::try_encode`] or
+    /// [`Encoder::encode_into`] for fallible allocation handling.
+    pub fn encode(&mut self, input: &[u8]) -> Vec<u8> {
+        self.try_encode(input)
+            .expect("lzo1x-999 memory allocation failed")
+    }
+
+    /// Encode `input` as one standard LZO1X stream and return both the encoded bytes
+    /// and a [`Trace`] of the parse rules and token shapes exercised.
+    ///
+    /// # Panics
+    ///
+    /// Panics if output allocation fails. Use [`Encoder::try_encode_traced`] or
+    /// [`Encoder::encode_traced_into`] for fallible allocation handling.
+    pub fn encode_traced(&mut self, input: &[u8]) -> (Vec<u8>, Trace) {
+        self.try_encode_traced(input)
+            .expect("lzo1x-999 memory allocation failed")
+    }
+
+    /// Fallibly encode `input` as one standard LZO1X stream, end marker included.
+    ///
+    /// Returns [`Error::Alloc`] if output or scratch allocation fails.
+    pub fn try_encode(&mut self, input: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.encode_into(input, &mut out)?;
+        Ok(out)
+    }
+
+    /// Fallibly encode `input` as one standard LZO1X stream and return both the
+    /// encoded bytes and a [`Trace`] of the parse rules and token shapes exercised.
+    ///
+    /// Returns [`Error::Alloc`] if output or scratch allocation fails.
+    pub fn try_encode_traced(&mut self, input: &[u8]) -> Result<(Vec<u8>, Trace), Error> {
+        let mut out = Vec::new();
+        let trace = self.encode_traced_into(input, &mut out)?;
+        Ok((out, trace))
+    }
+
+    /// Fallibly encode `input` as one standard LZO1X stream, appending the output
+    /// (including the `11 00 00` end marker) to `out`.
+    ///
+    /// If allocation fails, `out` is truncated back to its original length and
+    /// [`Error::Alloc`] is returned.
+    pub fn encode_into(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        self.encode_traced_into(input, out).map(|_| ())
+    }
+
+    /// Fallibly encode `input` as one standard LZO1X stream, appending the output
+    /// (including the `11 00 00` end marker) to `out`.
+    ///
+    /// Equivalent to [`Encoder::encode_into`]. If allocation fails, `out` is
+    /// truncated back to its original length and [`Error::Alloc`] is returned.
+    pub fn try_encode_into(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        self.encode_into(input, out)
+    }
+
+    /// Fallibly encode `input` as one standard LZO1X stream, appending the output
+    /// (including the `11 00 00` end marker) to `out` and returning its [`Trace`].
+    ///
+    /// If allocation fails, `out` is truncated back to its original length and
+    /// [`Error::Alloc`] is returned.
+    pub fn encode_traced_into(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<Trace, Error> {
+        let orig_len = out.len();
+        match self.encode_into_inner(input, out) {
+            Ok(trace) => Ok(trace),
+            Err(err) => {
+                out.truncate(orig_len);
+                Err(err)
+            }
+        }
+    }
+
+    fn encode_into_inner(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<Trace, Error> {
+        let n = data.len();
+        if n <= 3 {
+            return encode_tiny_into(data, out);
+        }
+
+        out.try_reserve(16).map_err(|_| Error::Alloc)?;
+        let _ = out.try_reserve(n / 2);
+
+        self.finder.begin_stream();
+        for slot in &mut self.cache {
+            slot.reset();
+        }
+
+        let mut t = 0u32;
+        let mut w = Writer::new(out);
+        let finder = &mut self.finder;
+        let cache = &mut self.cache;
+
+        let mut get = |p: usize, cache: &mut [Slot; 3]| -> Result<usize, Error> {
+            let idx = p % 3;
+            if cache[idx].pos != p {
+                cache[idx].pos = p;
+                let limited = finder.candidates(data, p, &mut cache[idx].candidates)?;
+                cache[idx].limited = limited;
+            }
+            Ok(idx)
+        };
+
+        let mut lit_start = 0;
+        let mut lits = Lits {
+            count: 1,
+            after_match: false,
+        };
+        let mut p = 1;
+        while p < n {
+            let s0 = get(p, cache)?;
+            let Some(a) = best(&cache[s0].candidates, lits) else {
+                p += 1;
+                lits = lits.plus(1);
+                continue;
+            };
+            let limited = cache[s0].limited;
+            let sa = score(a.len, a.cost);
+            let mut take = (a.len, a.dist);
+            let mut lc = 0isize;
+            for i in 1..=2usize {
+                if i == 2 && a.cost < 3 {
+                    break;
+                }
+                let c = lits.plus(i - 1).next_cost();
+                lc += c;
+                if p + i >= n {
+                    break;
+                }
+                let si = get(p + i, cache)?;
+                if let Some(b) = best(&cache[si].candidates, lits.plus(i)) {
+                    let sb = score(i + b.len, b.cost) - 2 * lc;
+                    if b.len >= a.len && sb >= sa {
+                        let tail = lits.after_match && (1..=3).contains(&lits.count);
+                        take = if i == 2 && tail && a.dist <= 0x400 {
+                            t |= Trace::DEFER_TWO_AS_PAIR;
+                            (2, a.dist)
+                        } else {
+                            (0, i)
+                        };
+                        t |= if i == 1 {
+                            Trace::DEFER_ONE
+                        } else {
+                            Trace::DEFER_TWO
+                        };
+                        for j in 0..i {
+                            t |= match lits.plus(j).next_cost() {
+                                4 => Trace::COST_RUN_START,
+                                3 => Trace::COST_RUN_LENGTH,
+                                _ => 0,
+                            };
+                        }
+                        break;
+                    }
+                }
+            }
+            if take.0 == 0 {
+                // A deferral skips every position it looked past.
+                let skip = take.1;
+                p += skip;
+                lits = lits.plus(skip);
+                continue;
+            }
+            if take.0 == a.len {
+                t |= a.cut;
+                if limited {
+                    t |= Trace::CHAIN_LIMIT;
+                }
+                if a.len == MAX_MATCH_LEN {
+                    t |= Trace::MAX_LENGTH;
+                }
+            }
+            if p - lit_start >= 19 && lit_start > 0 {
+                t |= Trace::LONG_RUN;
+            }
+            w.literals(&data[lit_start..p])?;
+            t |= w.matched(take.0, take.1)?;
+            p += take.0;
+            lit_start = p;
+            lits = Lits {
+                count: 0,
+                after_match: true,
+            };
+        }
+        if n - lit_start >= 19 && lit_start > 0 {
+            t |= Trace::LONG_RUN;
+        }
+        w.literals(&data[lit_start..n])?;
+        try_extend(w.out, &[0x11, 0, 0])?;
+        Ok(Trace(t))
+    }
+}
+
+/// Fast path for inputs of 0..=3 bytes, where no LZO1X match is admissible.
+fn encode_tiny_into(data: &[u8], out: &mut Vec<u8>) -> Result<Trace, Error> {
+    let mut w = Writer::new(out);
+    w.literals(data)?;
+    try_extend(w.out, &[0x11, 0, 0])?;
+    Ok(Trace(0))
+}
+
 /// Encode `data` as one standard LZO1X stream, end marker included, using the
 /// LZO1X-999 (level-9) parse.
+///
+/// For batch encoding, prefer [`Encoder`] to reuse the match-finder workspace
+/// across calls.
 ///
 /// # Panics
 ///
@@ -556,134 +645,18 @@ pub fn try_encode_lzo1x_999_traced(data: &[u8]) -> Result<(Vec<u8>, Trace), Erro
 /// If allocation fails, `out` is truncated back to its original length and
 /// [`Error::Alloc`] is returned.
 pub fn encode_lzo1x_999_into(data: &[u8], out: &mut Vec<u8>) -> Result<Trace, Error> {
-    let orig_len = out.len();
-    match encode_lzo1x_999_into_inner(data, out) {
-        Ok(trace) => Ok(trace),
-        Err(err) => {
-            out.truncate(orig_len);
-            Err(err)
-        }
-    }
-}
-
-fn encode_lzo1x_999_into_inner(data: &[u8], out: &mut Vec<u8>) -> Result<Trace, Error> {
-    let n = data.len();
-    out.try_reserve(16).map_err(|_| Error::Alloc)?;
-    let _ = out.try_reserve(n / 2);
-
-    let mut t = 0u32;
-    let mut w = Writer {
-        out,
-        low: None,
-        state: 0,
-        first: true,
-    };
-    let f = Finder::try_new(data)?;
-    // Candidates for p, p + 1, p + 2 (with the walk's limit flag), cached by position.
-    let mut cache: [Slot; 3] = [
-        (usize::MAX, Vec::new(), false),
-        (usize::MAX, Vec::new(), false),
-        (usize::MAX, Vec::new(), false),
-    ];
-    let get = |p: usize, cache: &mut [Slot; 3]| -> Result<usize, Error> {
-        let slot = p % 3;
-        if cache[slot].0 != p {
-            cache[slot].0 = p;
-            let mut v = core::mem::take(&mut cache[slot].1);
-            let res = f.candidates(p, &mut v);
-            cache[slot].1 = v;
-            cache[slot].2 = res?;
-        }
-        Ok(slot)
-    };
-
-    let mut lit_start = 0;
-    let mut lits = Lits {
-        count: 1,
-        after_match: false,
-    };
-    let mut p = 1;
-    while p < n {
-        let s0 = get(p, &mut cache)?;
-        let Some(a) = best(&cache[s0].1, lits) else {
-            p += 1;
-            lits = lits.plus(1);
-            continue;
-        };
-        let limited = cache[s0].2;
-        let sa = score(a.len, a.cost);
-        let mut take = (a.len, a.dist);
-        let mut lc = 0isize;
-        for i in 1..=2usize {
-            if i == 2 && a.cost < 3 {
-                break;
+    if data.len() <= 3 {
+        let orig_len = out.len();
+        return match encode_tiny_into(data, out) {
+            Ok(trace) => Ok(trace),
+            Err(err) => {
+                out.truncate(orig_len);
+                Err(err)
             }
-            let c = lits.plus(i - 1).next_cost();
-            lc += c;
-            if p + i >= n {
-                break;
-            }
-            let si = get(p + i, &mut cache)?;
-            if let Some(b) = best(&cache[si].1, lits.plus(i)) {
-                let sb = score(i + b.len, b.cost) - 2 * lc;
-                if b.len >= a.len && sb >= sa {
-                    let tail = lits.after_match && (1..=3).contains(&lits.count);
-                    take = if i == 2 && tail && a.dist <= 0x400 {
-                        t |= Trace::DEFER_TWO_AS_PAIR;
-                        (2, a.dist)
-                    } else {
-                        (0, i)
-                    };
-                    t |= if i == 1 {
-                        Trace::DEFER_ONE
-                    } else {
-                        Trace::DEFER_TWO
-                    };
-                    for j in 0..i {
-                        t |= match lits.plus(j).next_cost() {
-                            4 => Trace::COST_RUN_START,
-                            3 => Trace::COST_RUN_LENGTH,
-                            _ => 0,
-                        };
-                    }
-                    break;
-                }
-            }
-        }
-        if take.0 == 0 {
-            // A deferral skips every position it looked past.
-            let skip = take.1;
-            p += skip;
-            lits = lits.plus(skip);
-            continue;
-        }
-        if take.0 == a.len {
-            t |= a.cut;
-            if limited {
-                t |= Trace::CHAIN_LIMIT;
-            }
-            if a.len == MAX_MATCH_LEN {
-                t |= Trace::MAX_LENGTH;
-            }
-        }
-        if p - lit_start >= 19 && lit_start > 0 {
-            t |= Trace::LONG_RUN;
-        }
-        w.literals(&data[lit_start..p])?;
-        t |= w.matched(take.0, take.1)?;
-        p += take.0;
-        lit_start = p;
-        lits = Lits {
-            count: 0,
-            after_match: true,
         };
     }
-    if n - lit_start >= 19 && lit_start > 0 {
-        t |= Trace::LONG_RUN;
-    }
-    w.literals(&data[lit_start..n])?;
-    try_extend(w.out, &[0x11, 0, 0])?;
-    Ok(Trace(t))
+    let mut encoder = Encoder::try_new()?;
+    encoder.encode_traced_into(data, out)
 }
 
 #[cfg(test)]
@@ -707,6 +680,16 @@ mod tests {
         assert_eq!(&buf[..2], &[0xAA, 0xBB]);
         assert_eq!(&buf[2..], encode_lzo1x_999(b"XYZXYZXYZ").as_slice());
         assert!(!trace.is_empty());
+    }
+
+    #[test]
+    fn encoder_debug_and_default() {
+        let mut enc = Encoder::default();
+        assert!(!alloc::format!("{enc:?}").is_empty());
+        assert_eq!(
+            enc.encode(b"ABCDABCDABCD"),
+            encode_lzo1x_999(b"ABCDABCDABCD")
+        );
     }
 
     #[test]
